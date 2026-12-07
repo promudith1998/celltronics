@@ -4,9 +4,26 @@ import {
   OrdersController,
   PaymentsController,
   CheckoutPaymentIntent,
-  PaypalWalletContextShippingPreference,
-  PaypalExperienceUserAction,
+  OrderApplicationContextShippingPreference,
+  OrderApplicationContextUserAction,
 } from '@paypal/paypal-server-sdk';
+
+export class PayPalApiError extends Error {
+  issue?: string;
+  debugId?: string;
+  httpStatus?: number;
+
+  constructor(
+    message: string,
+    options?: { issue?: string; debugId?: string; httpStatus?: number }
+  ) {
+    super(message);
+    this.name = 'PayPalApiError';
+    this.issue = options?.issue;
+    this.debugId = options?.debugId;
+    this.httpStatus = options?.httpStatus;
+  }
+}
 
 function isLiveEnvironment(env?: string): boolean {
   const normalized = (env || '').trim().toLowerCase();
@@ -18,10 +35,24 @@ export function getPayPalEnvironmentName(): 'live' | 'sandbox' {
 }
 
 /**
- * Extracts human-readable error details from PayPal Server SDK ApiError responses.
+ * Extracts structured error details from PayPal Server SDK ApiError responses.
  */
-export function formatPayPalError(error: any, fallback: string): string {
-  if (!error) return fallback;
+export function extractPayPalError(
+  error: any,
+  fallback: string
+): { message: string; issue?: string; debugId?: string; httpStatus?: number } {
+  if (!error) return { message: fallback };
+
+  if (error instanceof PayPalApiError) {
+    return {
+      message: error.message,
+      issue: error.issue,
+      debugId: error.debugId,
+      httpStatus: error.httpStatus,
+    };
+  }
+
+  const httpStatus = typeof error?.statusCode === 'number' ? error.statusCode : undefined;
 
   let parsed: any = error?.result;
   if (!parsed && typeof error?.body === 'string') {
@@ -34,18 +65,35 @@ export function formatPayPalError(error: any, fallback: string): string {
 
   if (parsed) {
     const firstDetail = Array.isArray(parsed.details) ? parsed.details[0] : null;
-    const issue = firstDetail?.issue ? `[${firstDetail.issue}] ` : '';
+    const issueCode: string | undefined = firstDetail?.issue || parsed.name || undefined;
+    const issuePrefix = issueCode ? `[${issueCode}] ` : '';
     const desc =
       firstDetail?.description ||
       parsed.error_description ||
       parsed.message ||
       error.message ||
       fallback;
-    const debug = parsed.debug_id ? ` (debug_id: ${parsed.debug_id})` : '';
-    return `${issue}${desc}${debug}`;
+    const debugId: string | undefined = parsed.debug_id || undefined;
+    const debugSuffix = debugId ? ` (debug_id: ${debugId})` : '';
+    return {
+      message: `${issuePrefix}${desc}${debugSuffix}`,
+      issue: issueCode,
+      debugId,
+      httpStatus,
+    };
   }
 
-  return error?.message || fallback;
+  return {
+    message: error?.message || fallback,
+    httpStatus,
+  };
+}
+
+/**
+ * Extracts human-readable error details from PayPal Server SDK ApiError responses.
+ */
+export function formatPayPalError(error: any, fallback: string): string {
+  return extractPayPalError(error, fallback).message;
 }
 
 function getPayPalClient(): Client | null {
@@ -108,21 +156,38 @@ export async function createPayPalOrder(
 
   const ordersController = new OrdersController(client);
 
-  const fullName = [customer?.firstName, customer?.lastName].filter(Boolean).join(' ');
-  const shipping = customer?.address
+  const fullName = [customer?.firstName, customer?.lastName]
+    .map((part) => (part || '').trim())
+    .filter(Boolean)
+    .join(' ');
+  const trimmedAddress = (customer?.address || '').trim().slice(0, 300);
+  const trimmedCity = (customer?.city || '').trim().slice(0, 120);
+  const trimmedProvince = (customer?.province || 'ON').trim().slice(0, 60);
+  const trimmedPostal = (customer?.postalCode || '').replace(/\s+/g, ' ').trim().toUpperCase().slice(0, 16);
+  const countryCode = (customer?.countryCode || 'CA').trim().toUpperCase().slice(0, 2) || 'CA';
+
+  // Only send shipping address when the customer actually supplied street, city, and postal code.
+  // Avoid injecting placeholder addresses or mixing shipping with NO_SHIPPING.
+  const hasCompleteShippingAddress = Boolean(trimmedAddress && trimmedCity && trimmedPostal);
+  const shipping = hasCompleteShippingAddress
     ? {
         name: fullName ? { fullName } : undefined,
         address: {
-          addressLine1: customer.address,
-          adminArea2: customer.city || 'Toronto',
-          adminArea1: customer.province || 'ON',
-          postalCode: (customer.postalCode || 'M5A 4E5').replace(/\s+/g, ' ').trim(),
-          countryCode: customer.countryCode || 'CA',
+          addressLine1: trimmedAddress,
+          adminArea2: trimmedCity,
+          adminArea1: trimmedProvince || 'ON',
+          postalCode: trimmedPostal,
+          countryCode,
         },
       }
     : undefined;
 
   try {
+    // IMPORTANT: Do NOT set `paymentSource: { paypal: ... }` here.
+    // Pre-binding payment_source.paypal puts the order into PAYER_ACTION_REQUIRED
+    // locked to the PayPal Wallet and causes Debit/Credit Card (Visa/Mastercard/Amex)
+    // checkouts to fail. Keeping the order in CREATED status lets the PayPal JS SDK
+    // attach either PayPal Wallet or Card dynamically.
     const { result } = await ordersController.createOrder({
       body: {
         intent: CheckoutPaymentIntent.Capture,
@@ -136,25 +201,30 @@ export async function createPayPalOrder(
             shipping,
           },
         ],
-        paymentSource: {
-          paypal: {
-            experienceContext: {
-              brandName: 'CellCentral Mobile Accessories',
-              shippingPreference: PaypalWalletContextShippingPreference.NoShipping,
-              userAction: PaypalExperienceUserAction.PayNow,
-            },
-          },
+        applicationContext: {
+          brandName: 'CellCentral Mobile Accessories',
+          shippingPreference: hasCompleteShippingAddress
+            ? OrderApplicationContextShippingPreference.SetProvidedAddress
+            : OrderApplicationContextShippingPreference.NoShipping,
+          userAction: OrderApplicationContextUserAction.PayNow,
         },
       },
     });
 
     if (!result.id) {
-      throw new Error('PayPal order creation failed: missing order ID');
+      throw new PayPalApiError('PayPal order creation failed: missing order ID', {
+        httpStatus: 502,
+      });
     }
 
     return result.id;
   } catch (error: any) {
-    throw new Error(formatPayPalError(error, 'PayPal order creation failed'));
+    const parsed = extractPayPalError(error, 'PayPal order creation failed');
+    throw new PayPalApiError(parsed.message, {
+      issue: parsed.issue,
+      debugId: parsed.debugId,
+      httpStatus: parsed.httpStatus,
+    });
   }
 }
 
@@ -174,6 +244,10 @@ export async function capturePayPalOrder(orderId: string): Promise<any> {
       environment: 'demo',
       captureId: `CAPTURE-${Date.now()}`,
       captureStatus: 'COMPLETED',
+      paymentSourceType: 'paypal',
+      cardBrand: null,
+      cardLastDigits: null,
+      cardType: null,
     };
   }
 
@@ -188,13 +262,23 @@ export async function capturePayPalOrder(orderId: string): Promise<any> {
     const captureStatus = capture?.status || result.status;
 
     if (captureStatus === 'DECLINED' || captureStatus === 'FAILED') {
-      const reason = capture?.statusDetails?.reason || 'Payment was declined by PayPal.';
-      throw new Error(`PayPal capture ${captureStatus}: ${reason}`);
+      const reason = capture?.statusDetails?.reason || 'Payment was declined by the card issuer.';
+      throw new PayPalApiError(`Payment ${captureStatus}: ${reason}`, {
+        issue: 'INSTRUMENT_DECLINED',
+        httpStatus: 422,
+      });
     }
+
+    const cardSource = result.paymentSource?.card;
+    const paymentSourceType = cardSource
+      ? 'card'
+      : result.paymentSource?.applePay
+      ? 'apple_pay'
+      : 'paypal';
 
     const payerGiven = result.payer?.name?.givenName || '';
     const payerSurname = result.payer?.name?.surname || '';
-    const payerName = `${payerGiven} ${payerSurname}`.trim() || undefined;
+    const payerName = `${payerGiven} ${payerSurname}`.trim() || cardSource?.name || undefined;
 
     return {
       ...result,
@@ -205,10 +289,19 @@ export async function capturePayPalOrder(orderId: string): Promise<any> {
       capturedCurrency: capture?.amount?.currencyCode || 'CAD',
       payerEmail: result.payer?.emailAddress || null,
       payerName: payerName || null,
+      paymentSourceType,
+      cardBrand: cardSource?.brand || null,
+      cardLastDigits: cardSource?.lastDigits || null,
+      cardType: cardSource?.type || null,
       createTime: capture?.createTime || result.createTime || new Date().toISOString(),
     };
   } catch (error: any) {
-    throw new Error(formatPayPalError(error, 'Failed to capture PayPal order'));
+    const parsed = extractPayPalError(error, 'Failed to capture PayPal order');
+    throw new PayPalApiError(parsed.message, {
+      issue: parsed.issue,
+      debugId: parsed.debugId,
+      httpStatus: parsed.httpStatus,
+    });
   }
 }
 

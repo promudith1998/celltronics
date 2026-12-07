@@ -25,7 +25,7 @@ const PayPalCheckoutButton = dynamic(
           fontWeight: 500,
         }}
       >
-        Loading secure PayPal & Apple Pay options...
+        Loading secure Card, PayPal &amp; Apple Pay checkout...
       </div>
     ),
   }
@@ -42,10 +42,7 @@ export default function CheckoutPage() {
   const [province, setProvince] = useState('ON');
   const [postalCode, setPostalCode] = useState('');
   const [shippingMethod, setShippingMethod] = useState<'standard' | 'express'>('standard');
-  const [paymentMethod, setPaymentMethod] = useState<'paypal' | 'apple' | 'card' | 'interac'>('paypal');
-  const [cardNumber, setCardNumber] = useState('');
-  const [cardExpiry, setCardExpiry] = useState('');
-  const [cardCvc, setCardCvc] = useState('');
+  const [paymentMethod, setPaymentMethod] = useState<'card' | 'paypal' | 'apple' | 'interac'>('card');
 
   const [orderPlaced, setOrderPlaced] = useState(false);
   const [orderNumber, setOrderNumber] = useState('');
@@ -56,6 +53,9 @@ export default function CheckoutPage() {
     currency?: string | null;
     payerEmail?: string | null;
     environment?: string | null;
+    paymentSourceType?: string | null;
+    cardBrand?: string | null;
+    cardLastDigits?: string | null;
   } | null>(null);
 
   const expressFee = shippingMethod === 'express' ? 9.99 : 0;
@@ -86,6 +86,30 @@ export default function CheckoutPage() {
       details?.purchase_units?.[0]?.payments?.captures?.[0]?.id ||
       null;
 
+    const paymentSourceType =
+      details?.paymentSourceType ||
+      (details?.paymentSource?.card || details?.payment_source?.card ? 'card' : null) ||
+      (paymentMethod === 'card' ? 'card' : 'paypal');
+
+    const cardBrand =
+      details?.cardBrand ||
+      details?.paymentSource?.card?.brand ||
+      details?.payment_source?.card?.brand ||
+      null;
+
+    const cardLastDigits =
+      details?.cardLastDigits ||
+      details?.paymentSource?.card?.lastDigits ||
+      details?.payment_source?.card?.last_digits ||
+      null;
+
+    const recordedPaymentMethod =
+      paymentSourceType === 'card'
+        ? 'credit_card'
+        : paymentSourceType === 'apple_pay'
+        ? 'apple_pay'
+        : 'paypal';
+
     setOrderNumber(finalOrderNumber);
     setPaymentReceipt({
       captureId,
@@ -94,6 +118,9 @@ export default function CheckoutPage() {
       currency: details?.capturedCurrency || 'CAD',
       payerEmail: resolvedPayerEmail,
       environment: details?.environment || null,
+      paymentSourceType,
+      cardBrand,
+      cardLastDigits,
     });
     setOrderPlaced(true);
 
@@ -120,7 +147,7 @@ export default function CheckoutPage() {
       shipping: shippingMethod === 'express' ? 9.99 : shipping,
       tax,
       total: grandTotal,
-      paymentMethod
+      paymentMethod: recordedPaymentMethod
     }).catch((err) => console.warn('Order Supabase sync skipped:', err));
 
     clearCart();
@@ -202,8 +229,20 @@ export default function CheckoutPage() {
           </div>
           {paymentReceipt?.captureId && (
             <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid var(--gray-200)', paddingBottom: '12px', marginBottom: '12px' }}>
-              <span style={{ fontSize: '13px', color: 'var(--gray-400)', fontWeight: 600 }}>PayPal Transaction ID:</span>
+              <span style={{ fontSize: '13px', color: 'var(--gray-400)', fontWeight: 600 }}>Transaction ID:</span>
               <span className="mono" style={{ fontWeight: 700, color: 'var(--blue)' }}>{paymentReceipt.captureId}</span>
+            </div>
+          )}
+          {(paymentReceipt?.cardBrand || paymentReceipt?.paymentSourceType) && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid var(--gray-200)', paddingBottom: '12px', marginBottom: '12px' }}>
+              <span style={{ fontSize: '13px', color: 'var(--gray-400)', fontWeight: 600 }}>Payment Method:</span>
+              <span style={{ fontWeight: 700, color: 'var(--navy)' }}>
+                {paymentReceipt.cardBrand
+                  ? `${paymentReceipt.cardBrand}${paymentReceipt.cardLastDigits ? ` •••• ${paymentReceipt.cardLastDigits}` : ''}`
+                  : paymentReceipt.paymentSourceType === 'card'
+                  ? 'Credit / Debit Card'
+                  : 'PayPal'}
+              </span>
             </div>
           )}
           {paymentReceipt?.amountPaid && (
@@ -214,13 +253,16 @@ export default function CheckoutPage() {
               </span>
             </div>
           )}
-          <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid var(--gray-200)', paddingBottom: '12px', marginBottom: '12px' }}>
-            <span style={{ fontSize: '13px', color: 'var(--gray-400)', fontWeight: 600 }}>Shipping to:</span>
-            <span style={{ fontWeight: 600, color: 'var(--navy)', textAlign: 'right' }}>
-              {firstName} {lastName}<br />
-              {address}, {city}, {province} {postalCode}
-            </span>
-          </div>
+          {(firstName || lastName || address || city) && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid var(--gray-200)', paddingBottom: '12px', marginBottom: '12px' }}>
+              <span style={{ fontSize: '13px', color: 'var(--gray-400)', fontWeight: 600 }}>Shipping to:</span>
+              <span style={{ fontWeight: 600, color: 'var(--navy)', textAlign: 'right' }}>
+                {[firstName, lastName].filter(Boolean).join(' ')}
+                {(firstName || lastName) && (address || city) ? <br /> : null}
+                {[address, city, [province, postalCode].filter(Boolean).join(' ')].filter(Boolean).join(', ')}
+              </span>
+            </div>
+          )}
           <div style={{ display: 'flex', justifyContent: 'space-between' }}>
             <span style={{ fontSize: '13px', color: 'var(--gray-400)', fontWeight: 600 }}>Estimated Delivery:</span>
             <span style={{ fontWeight: 700, color: '#1EA672' }}>
@@ -424,10 +466,18 @@ export default function CheckoutPage() {
             </div>
           </div>
 
-          {/* 4. Payment Methods & PayPal / Apple Pay Integration */}
+          {/* 4. Payment Methods — Visa/Mastercard/Amex Cards, PayPal & Apple Pay */}
           <div style={{ background: '#fff', border: '1px solid var(--gray-100)', borderRadius: 'var(--radius)', padding: '24px', marginBottom: '24px' }}>
             <h3 style={{ fontSize: '16px', fontWeight: 700, marginBottom: '16px' }}>4. Payment Details</h3>
             <div style={{ display: 'flex', gap: '8px', marginBottom: '20px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className={`btn btn-sm ${paymentMethod === 'card' ? 'btn-navy' : 'btn-ghost'}`}
+                onClick={() => setPaymentMethod('card')}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+              >
+                <CreditCard size={14} /> Credit / Debit Card
+              </button>
               <button
                 type="button"
                 className={`btn btn-sm ${paymentMethod === 'paypal' ? 'btn-navy' : 'btn-ghost'}`}
@@ -447,13 +497,6 @@ export default function CheckoutPage() {
               </button>
               <button
                 type="button"
-                className={`btn btn-sm ${paymentMethod === 'card' ? 'btn-navy' : 'btn-ghost'}`}
-                onClick={() => setPaymentMethod('card')}
-              >
-                <CreditCard size={14} /> Credit Card
-              </button>
-              <button
-                type="button"
                 className={`btn btn-sm ${paymentMethod === 'interac' ? 'btn-navy' : 'btn-ghost'}`}
                 onClick={() => setPaymentMethod('interac')}
               >
@@ -461,24 +504,63 @@ export default function CheckoutPage() {
               </button>
             </div>
 
-            {/* PayPal / Apple Pay Section */}
-            {(paymentMethod === 'paypal' || paymentMethod === 'apple') && (
+            {/* Live PCI-Compliant Card, PayPal & Digital Wallet Checkout */}
+            {paymentMethod !== 'interac' && (
               <div style={{ padding: '20px', background: '#FFFFFF', borderRadius: '12px', border: '1.5px solid #E2E8F0', boxShadow: '0 2px 10px rgba(0,0,0,0.03)', marginBottom: '16px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', marginBottom: '12px' }}>
                   <span style={{ fontSize: '13px', fontWeight: 700, color: 'var(--navy)' }}>
-                    {paymentMethod === 'paypal' ? 'Fast & Secure PayPal Checkout' : 'Apple Pay / Digital Wallet'}
+                    {paymentMethod === 'card'
+                      ? 'Pay with Visa, Mastercard, Amex or Discover'
+                      : paymentMethod === 'paypal'
+                      ? 'Fast & Secure PayPal & Card Checkout'
+                      : 'Apple Pay / Digital Wallet'}
                   </span>
                   <span style={{ fontSize: '12px', color: '#16A34A', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '4px' }}>
                     <ShieldCheck size={14} /> Instant Authorization
                   </span>
                 </div>
 
+                {paymentMethod === 'card' && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '12px' }}>
+                    {['VISA', 'Mastercard', 'AMEX', 'Discover'].map((brand) => (
+                      <span
+                        key={brand}
+                        style={{
+                          fontSize: '11px',
+                          fontWeight: 800,
+                          padding: '3px 9px',
+                          borderRadius: '6px',
+                          background: brand === 'VISA' ? '#EFF6FF' : '#F8FAFC',
+                          color: brand === 'VISA' ? '#1A1F71' : '#334155',
+                          border: brand === 'VISA' ? '1px solid #BFDBFE' : '1px solid #E2E8F0',
+                          letterSpacing: '0.03em',
+                        }}
+                      >
+                        {brand}
+                      </span>
+                    ))}
+                    <span style={{ fontSize: '11.5px', color: '#64748B', marginLeft: '4px' }}>
+                      No PayPal account required
+                    </span>
+                  </div>
+                )}
+
                 <p style={{ fontSize: '12.5px', color: '#64748B', margin: '0 0 16px', lineHeight: 1.5 }}>
-                  Click below to authorize your {paymentMethod === 'paypal' ? 'PayPal' : 'Apple Pay'} payment of{' '}
-                  <strong style={{ color: '#0F172A' }}>${grandTotal.toFixed(2)} CAD</strong>.
+                  {paymentMethod === 'card' ? (
+                    <>
+                      Click <strong>Debit or Credit Card</strong> below to securely enter your Visa or credit/debit card details and pay{' '}
+                      <strong style={{ color: '#0F172A' }}>${grandTotal.toFixed(2)} CAD</strong>.
+                    </>
+                  ) : (
+                    <>
+                      Click below to authorize your {paymentMethod === 'paypal' ? 'PayPal or Card' : 'Apple Pay'} payment of{' '}
+                      <strong style={{ color: '#0F172A' }}>${grandTotal.toFixed(2)} CAD</strong>.
+                    </>
+                  )}
                 </p>
 
                 <PayPalCheckoutButton
+                  mode={paymentMethod === 'card' ? 'card' : 'all'}
                   amount={grandTotal}
                   currency="CAD"
                   customer={{
@@ -495,47 +577,6 @@ export default function CheckoutPage() {
               </div>
             )}
 
-            {paymentMethod === 'card' && (
-              <div>
-                <div style={{ marginBottom: '12px' }}>
-                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '4px' }}>Card Number</label>
-                  <input
-                    type="text"
-                    placeholder="4500 •••• •••• 1234"
-                    value={cardNumber}
-                    onChange={(e) => setCardNumber(e.target.value)}
-                    required
-                    style={{ width: '100%', padding: '11px 14px', borderRadius: '8px', border: '1.5px solid var(--gray-200)', fontFamily: 'var(--font-mono), monospace' }}
-                  />
-                </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '4px' }}>Expiry (MM/YY)</label>
-                    <input
-                      type="text"
-                      placeholder="12/28"
-                      value={cardExpiry}
-                      onChange={(e) => setCardExpiry(e.target.value)}
-                      required
-                      style={{ width: '100%', padding: '11px 14px', borderRadius: '8px', border: '1.5px solid var(--gray-200)' }}
-                    />
-                  </div>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '4px' }}>CVC / CVV</label>
-                    <input
-                      type="text"
-                      placeholder="123"
-                      value={cardCvc}
-                      onChange={(e) => setCardCvc(e.target.value)}
-                      required
-                      maxLength={4}
-                      style={{ width: '100%', padding: '11px 14px', borderRadius: '8px', border: '1.5px solid var(--gray-200)' }}
-                    />
-                  </div>
-                </div>
-              </div>
-            )}
-
             {paymentMethod === 'interac' && (
               <div style={{ padding: '16px', background: '#FFFBEB', borderRadius: '10px', border: '1px solid #FDE68A', fontSize: '13px', color: '#92400E' }}>
                 <strong>Interac e-Transfer Instructions:</strong> Send payment to <strong>payments@cellcentral.ca</strong> with your order reference after submitting.
@@ -543,7 +584,7 @@ export default function CheckoutPage() {
             )}
           </div>
 
-          {paymentMethod !== 'paypal' && paymentMethod !== 'apple' && (
+          {paymentMethod === 'interac' && (
             <button type="submit" className="btn btn-grad btn-block" style={{ padding: '16px', fontSize: '16px' }}>
               PLACE ORDER (${grandTotal.toFixed(2)} CAD)
             </button>

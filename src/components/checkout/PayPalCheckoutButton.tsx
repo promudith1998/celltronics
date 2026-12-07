@@ -1,8 +1,8 @@
 'use client';
 
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { PayPalScriptProvider, PayPalButtons } from '@paypal/react-paypal-js';
-import { ShieldCheck, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react';
+import { PayPalScriptProvider, PayPalButtons, FUNDING } from '@paypal/react-paypal-js';
+import { ShieldCheck, AlertCircle, Loader2, CreditCard } from 'lucide-react';
 
 export interface PayPalCustomerInfo {
   firstName?: string;
@@ -14,30 +14,48 @@ export interface PayPalCustomerInfo {
   postalCode?: string;
 }
 
+export type PayPalCheckoutMode = 'all' | 'paypal' | 'card';
+
 interface PayPalCheckoutButtonProps {
   amount: number;
   currency?: string;
   referenceId?: string;
   customer?: PayPalCustomerInfo;
+  mode?: PayPalCheckoutMode;
   onSuccess: (orderId: string, details?: any) => void;
   onError?: (err: any) => void;
   disabled?: boolean;
 }
 
+type PaymentClientError = Error & {
+  issue?: string | null;
+  debugId?: string | null;
+};
+
 async function apiCreateOrder(
   amountVal: string,
   currencyVal: string,
   customer?: PayPalCustomerInfo,
-  referenceId?: string
+  referenceId?: string,
+  paymentSource?: string
 ): Promise<string> {
   const res = await fetch('/api/paypal/create-order', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ amount: amountVal, currency: currencyVal, customer, referenceId }),
+    body: JSON.stringify({
+      amount: amountVal,
+      currency: currencyVal,
+      customer,
+      referenceId,
+      paymentSource,
+    }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.id) {
-    throw new Error(data.error || 'Failed to create PayPal order');
+    const err = new Error(data.error || 'Failed to create payment order') as PaymentClientError;
+    err.issue = data.issue || null;
+    err.debugId = data.debugId || null;
+    throw err;
   }
   return data.id;
 }
@@ -48,9 +66,12 @@ async function apiCaptureOrder(orderId: string): Promise<any> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ orderId }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || 'Failed to capture PayPal order');
+    const err = new Error(data.error || 'Failed to capture payment') as PaymentClientError;
+    err.issue = data.issue || null;
+    err.debugId = data.debugId || null;
+    throw err;
   }
   return data;
 }
@@ -60,6 +81,7 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
   currency = 'CAD',
   referenceId,
   customer,
+  mode = 'all',
   onSuccess,
   onError,
   disabled = false,
@@ -86,20 +108,52 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
 
   const clientId = process.env.NEXT_PUBLIC_PAYPAL_CLIENT_ID;
   const isConfigured = Boolean(clientId && clientId !== 'your_sandbox_client_id_here');
+  const envRaw = (process.env.NEXT_PUBLIC_PAYPAL_ENVIRONMENT || 'sandbox').trim().toLowerCase();
+  const sdkEnvironment: 'production' | 'sandbox' =
+    envRaw === 'live' || envRaw === 'production' ? 'production' : 'sandbox';
 
-  // Memoize options to prevent PayPalScriptProvider from tearing down and reloading the script
+  // Memoize options to prevent PayPalScriptProvider from tearing down and reloading the script.
+  // Card funding MUST remain enabled (do NOT set disableFunding: 'card') so Visa, Mastercard,
+  // Amex, and Discover payments work via PayPal's PCI-compliant Debit or Credit Card flow.
   const scriptOptions = useMemo(
     () => ({
       clientId: (clientId as string) || '',
-      currency: currency,
+      environment: sdkEnvironment,
+      currency,
       intent: 'capture',
       components: 'buttons',
-      enableFunding: 'applepay,paylater',
-      disableFunding: 'card',
+      enableFunding: 'card,applepay,paylater',
       locale: 'en_CA',
     }),
-    [clientId, currency]
+    [clientId, sdkEnvironment, currency]
   );
+
+  const fundingSource =
+    mode === 'card' ? FUNDING.CARD : mode === 'paypal' ? FUNDING.PAYPAL : undefined;
+
+  const buttonStyle = useMemo(
+    () =>
+      mode === 'card'
+        ? {
+            layout: 'vertical' as const,
+            color: 'black' as const,
+            shape: 'rect' as const,
+            height: 48,
+          }
+        : {
+            layout: 'vertical' as const,
+            color: 'gold' as const,
+            shape: 'rect' as const,
+            label: 'paypal' as const,
+            height: 48,
+          },
+    [mode]
+  );
+
+  // Clear stale error messages when switching between card/paypal modes
+  useEffect(() => {
+    setErrorMessage('');
+  }, [mode]);
 
   // Suppress harmless PayPal internal zoid component-close unhandled rejections
   useEffect(() => {
@@ -126,10 +180,13 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
     setIsProcessing(true);
     setErrorMessage('');
     try {
-      const id = await apiCreateOrder(amount.toFixed(2), currency, customer);
+      const id = await apiCreateOrder(amount.toFixed(2), currency, customer, referenceId, mode);
       const captureResult = await apiCaptureOrder(id);
       setIsProcessing(false);
-      onSuccess(id, captureResult);
+      onSuccess(id, {
+        ...captureResult,
+        paymentSourceType: mode === 'card' ? 'card' : captureResult?.paymentSourceType || 'paypal',
+      });
     } catch (err: any) {
       setIsProcessing(false);
       setErrorMessage(err.message || 'Payment simulation failed.');
@@ -154,7 +211,7 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
             marginBottom: '12px',
           }}
         >
-          <AlertCircle size={16} />
+          <AlertCircle size={16} style={{ flexShrink: 0 }} />
           <span>{errorMessage}</span>
         </div>
       )}
@@ -175,39 +232,37 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
             marginBottom: '12px',
           }}
         >
-          <Loader2 size={16} className="animate-spin" />
-          <span>Capturing PayPal payment securely... Please do not close this window.</span>
+          <Loader2 size={16} className="animate-spin" style={{ flexShrink: 0 }} />
+          <span>Authorizing &amp; capturing payment securely... Please do not close this window.</span>
         </div>
       )}
 
       {isConfigured ? (
         <PayPalScriptProvider options={scriptOptions}>
           <PayPalButtons
+            key={mode}
+            fundingSource={fundingSource}
+            forceReRender={[mode, currency]}
             disabled={disabled || isProcessing}
-            style={{
-              layout: 'vertical',
-              color: 'gold',
-              shape: 'rect',
-              label: 'paypal',
-              height: 48,
-            }}
-            createOrder={async () => {
+            style={buttonStyle}
+            createOrder={async (data) => {
               try {
                 setErrorMessage('');
                 const id = await apiCreateOrder(
                   amountRef.current.toFixed(2),
                   currencyRef.current,
                   customerRef.current,
-                  referenceIdRef.current
+                  referenceIdRef.current,
+                  data?.paymentSource
                 );
                 return id;
               } catch (err: any) {
-                setErrorMessage(err.message || 'Could not initiate PayPal order.');
+                setErrorMessage(err.message || 'Could not initiate payment order.');
                 if (onErrorRef.current) onErrorRef.current(err);
                 throw err;
               }
             }}
-            onApprove={async (data) => {
+            onApprove={async (data, actions) => {
               try {
                 setIsProcessing(true);
                 setErrorMessage('');
@@ -217,6 +272,12 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
                 onSuccessRef.current(orderId, details);
               } catch (err: any) {
                 setIsProcessing(false);
+                if (err?.issue === 'INSTRUMENT_DECLINED' && actions?.restart) {
+                  setErrorMessage(
+                    'Your card was declined by the card issuer. Please check your card details or try another Visa/Mastercard.'
+                  );
+                  return actions.restart();
+                }
                 setErrorMessage(err.message || 'Payment capture failed.');
                 if (onErrorRef.current) onErrorRef.current(err);
               }
@@ -238,99 +299,154 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
               }
               setErrorMessage(
                 err?.message && !errStr.includes('zoid')
-                  ? `PayPal error: ${err.message}`
-                  : 'PayPal reported an error during checkout.'
+                  ? `Payment error: ${err.message}`
+                  : 'Payment gateway reported an error during checkout. Please check your card details and try again.'
               );
               if (onErrorRef.current) onErrorRef.current(err);
             }}
-          />
+          >
+            {mode === 'card' && (
+              <div
+                style={{
+                  padding: '12px 14px',
+                  borderRadius: '8px',
+                  background: '#FFF7ED',
+                  border: '1px solid #FED7AA',
+                  color: '#9A3412',
+                  fontSize: '12.5px',
+                  lineHeight: 1.5,
+                }}
+              >
+                Direct card checkout is temporarily unavailable in this browser session. Please switch to the{' '}
+                <strong>PayPal Account</strong> tab to pay with your Visa or Mastercard via PayPal.
+              </div>
+            )}
+          </PayPalButtons>
         </PayPalScriptProvider>
       ) : (
-        /* Demo & Sandbox Fallback Button with Authentic PayPal & Apple Pay Branding */
+        /* Demo & Sandbox Fallback Button with Authentic Card, PayPal & Apple Pay Branding */
         <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-          <button
-            type="button"
-            onClick={handleSimulatedPayment}
-            disabled={disabled || isProcessing}
-            style={{
-              width: '100%',
-              padding: '13px 20px',
-              borderRadius: '8px',
-              border: 'none',
-              background: '#FFC439',
-              color: '#003087',
-              fontSize: '15px',
-              fontWeight: 800,
-              cursor: disabled || isProcessing ? 'not-allowed' : 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: '10px',
-              boxShadow: '0 4px 12px rgba(255, 196, 57, 0.35)',
-              transition: 'all 0.15s ease',
-              opacity: disabled || isProcessing ? 0.7 : 1,
-            }}
-          >
-            {isProcessing ? (
-              <>
-                <Loader2 size={18} className="animate-spin" />
-                <span>Processing PayPal Transaction...</span>
-              </>
-            ) : (
-              <>
-                <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
-                  <path
-                    d="M20.067 8.478c-.492 4.412-3.46 6.945-7.79 6.945h-2.13a.92.92 0 00-.91.776l-1.07 6.786a.61.61 0 01-.603.515H4.128a.61.61 0 01-.604-.707l3.056-19.38a.92.92 0 01.91-.776h5.885c3.677 0 6.223 1.94 5.692 5.841z"
-                    fill="#003087"
-                  />
-                  <path
-                    d="M20.067 8.478c-.492 4.412-3.46 6.945-7.79 6.945h-2.13a.92.92 0 00-.91.776l-1.07 6.786a.61.61 0 01-.603.515H4.128a.61.61 0 01-.604-.707l3.056-19.38a.92.92 0 01.91-.776h5.885c3.677 0 6.223 1.94 5.692 5.841z"
-                    fill="#0079C1"
-                    opacity="0.85"
-                  />
-                </svg>
-                <span>Pay with PayPal ({currency} ${amount.toFixed(2)})</span>
-              </>
-            )}
-          </button>
+          {mode === 'card' ? (
+            <button
+              type="button"
+              onClick={handleSimulatedPayment}
+              disabled={disabled || isProcessing}
+              style={{
+                width: '100%',
+                padding: '13px 20px',
+                borderRadius: '8px',
+                border: 'none',
+                background: '#1E293B',
+                color: '#FFFFFF',
+                fontSize: '15px',
+                fontWeight: 800,
+                cursor: disabled || isProcessing ? 'not-allowed' : 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '10px',
+                boxShadow: '0 4px 12px rgba(15, 23, 42, 0.25)',
+                transition: 'all 0.15s ease',
+                opacity: disabled || isProcessing ? 0.7 : 1,
+              }}
+            >
+              {isProcessing ? (
+                <>
+                  <Loader2 size={18} className="animate-spin" />
+                  <span>Processing Card Payment...</span>
+                </>
+              ) : (
+                <>
+                  <CreditCard size={18} />
+                  <span>Debit or Credit Card ({currency} ${amount.toFixed(2)})</span>
+                </>
+              )}
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={handleSimulatedPayment}
+                disabled={disabled || isProcessing}
+                style={{
+                  width: '100%',
+                  padding: '13px 20px',
+                  borderRadius: '8px',
+                  border: 'none',
+                  background: '#FFC439',
+                  color: '#003087',
+                  fontSize: '15px',
+                  fontWeight: 800,
+                  cursor: disabled || isProcessing ? 'not-allowed' : 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '10px',
+                  boxShadow: '0 4px 12px rgba(255, 196, 57, 0.35)',
+                  transition: 'all 0.15s ease',
+                  opacity: disabled || isProcessing ? 0.7 : 1,
+                }}
+              >
+                {isProcessing ? (
+                  <>
+                    <Loader2 size={18} className="animate-spin" />
+                    <span>Processing PayPal Transaction...</span>
+                  </>
+                ) : (
+                  <>
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+                      <path
+                        d="M20.067 8.478c-.492 4.412-3.46 6.945-7.79 6.945h-2.13a.92.92 0 00-.91.776l-1.07 6.786a.61.61 0 01-.603.515H4.128a.61.61 0 01-.604-.707l3.056-19.38a.92.92 0 01.91-.776h5.885c3.677 0 6.223 1.94 5.692 5.841z"
+                        fill="#003087"
+                      />
+                      <path
+                        d="M20.067 8.478c-.492 4.412-3.46 6.945-7.79 6.945h-2.13a.92.92 0 00-.91.776l-1.07 6.786a.61.61 0 01-.603.515H4.128a.61.61 0 01-.604-.707l3.056-19.38a.92.92 0 01.91-.776h5.885c3.677 0 6.223 1.94 5.692 5.841z"
+                        fill="#0079C1"
+                        opacity="0.85"
+                      />
+                    </svg>
+                    <span>Pay with PayPal ({currency} ${amount.toFixed(2)})</span>
+                  </>
+                )}
+              </button>
 
-          <button
-            type="button"
-            onClick={handleSimulatedPayment}
-            disabled={disabled || isProcessing}
-            style={{
-              width: '100%',
-              padding: '13px 20px',
-              borderRadius: '8px',
-              border: 'none',
-              background: '#000000',
-              color: '#FFFFFF',
-              fontSize: '15px',
-              fontWeight: 800,
-              cursor: disabled || isProcessing ? 'not-allowed' : 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: '10px',
-              boxShadow: '0 4px 12px rgba(0, 0, 0, 0.25)',
-              transition: 'all 0.15s ease',
-              opacity: disabled || isProcessing ? 0.7 : 1,
-            }}
-          >
-            {isProcessing ? (
-              <>
-                <Loader2 size={18} className="animate-spin" />
-                <span>Processing Digital Wallet...</span>
-              </>
-            ) : (
-              <>
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
-                  <path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.37c.62-.75 1.04-1.8 0.92-2.85-.9.04-1.99.6-2.63 1.35-.57.65-1.07 1.72-.93 2.74 1.01.08 2.03-.49 2.64-1.24z" />
-                </svg>
-                <span>Pay with Apple Pay ({currency} ${amount.toFixed(2)})</span>
-              </>
-            )}
-          </button>
+              <button
+                type="button"
+                onClick={handleSimulatedPayment}
+                disabled={disabled || isProcessing}
+                style={{
+                  width: '100%',
+                  padding: '13px 20px',
+                  borderRadius: '8px',
+                  border: 'none',
+                  background: '#1E293B',
+                  color: '#FFFFFF',
+                  fontSize: '15px',
+                  fontWeight: 800,
+                  cursor: disabled || isProcessing ? 'not-allowed' : 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '10px',
+                  boxShadow: '0 4px 12px rgba(15, 23, 42, 0.25)',
+                  transition: 'all 0.15s ease',
+                  opacity: disabled || isProcessing ? 0.7 : 1,
+                }}
+              >
+                {isProcessing ? (
+                  <>
+                    <Loader2 size={18} className="animate-spin" />
+                    <span>Processing Card Payment...</span>
+                  </>
+                ) : (
+                  <>
+                    <CreditCard size={18} />
+                    <span>Debit or Credit Card ({currency} ${amount.toFixed(2)})</span>
+                  </>
+                )}
+              </button>
+            </>
+          )}
 
           <div
             style={{
@@ -347,7 +463,7 @@ export const PayPalCheckoutButton: React.FC<PayPalCheckoutButtonProps> = ({
           >
             <ShieldCheck size={14} color="#0B63F6" />
             <span>
-              Connected to PayPal & Apple Pay API. (To switch from sandbox to live production, set keys in <code>.env.local</code>)
+              Demo Mode: Set PayPal API keys in <code>.env.local</code> for live Visa, Mastercard &amp; PayPal processing.
             </span>
           </div>
         </div>

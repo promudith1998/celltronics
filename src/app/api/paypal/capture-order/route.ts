@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { capturePayPalOrder } from '@/lib/paypal';
+import { capturePayPalOrder, extractPayPalError } from '@/lib/paypal';
 
 export async function POST(request: Request) {
   try {
@@ -14,9 +14,18 @@ export async function POST(request: Request) {
     return NextResponse.json(result);
   } catch (error: any) {
     console.error('API Error capturing PayPal order:', error);
+    const parsed = extractPayPalError(error, 'Failed to capture PayPal order');
+    const status =
+      parsed.httpStatus && parsed.httpStatus >= 400 && parsed.httpStatus < 600
+        ? parsed.httpStatus
+        : 500;
     return NextResponse.json(
-      { error: error.message || 'Failed to capture PayPal order' },
-      { status: 500 }
+      {
+        error: parsed.message,
+        issue: parsed.issue || null,
+        debugId: parsed.debugId || null,
+      },
+      { status }
     );
   }
 }

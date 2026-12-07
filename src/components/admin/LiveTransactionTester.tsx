@@ -46,6 +46,9 @@ interface LiveReceipt {
   currency: string;
   payerEmail: string | null;
   payerName: string | null;
+  paymentSourceType?: string | null;
+  cardBrand?: string | null;
+  cardLastDigits?: string | null;
   environment: string;
   timestamp: string;
   dbSynced: boolean;
@@ -135,6 +138,20 @@ export const LiveTransactionTester: React.FC<LiveTransactionTesterProps> = ({ on
     const payerName =
       details?.payerName ||
       [details?.payer?.name?.givenName, details?.payer?.name?.surname].filter(Boolean).join(' ') ||
+      details?.paymentSource?.card?.name ||
+      null;
+    const paymentSourceType =
+      details?.paymentSourceType ||
+      (details?.paymentSource?.card || details?.payment_source?.card ? 'card' : 'paypal');
+    const cardBrand =
+      details?.cardBrand ||
+      details?.paymentSource?.card?.brand ||
+      details?.payment_source?.card?.brand ||
+      null;
+    const cardLastDigits =
+      details?.cardLastDigits ||
+      details?.paymentSource?.card?.lastDigits ||
+      details?.payment_source?.card?.last_digits ||
       null;
 
     let dbSynced = false;
@@ -144,7 +161,7 @@ export const LiveTransactionTester: React.FC<LiveTransactionTesterProps> = ({ on
         customerEmail: payerEmail || 'live-test@cellcentral.ca',
         customerName: payerName || 'Live Test Buyer',
         shippingAddress: {
-          address: 'Live PayPal Verification Test',
+          address: 'Live Payment Verification Test',
           city: 'Toronto',
           province: 'ON',
           postalCode: 'M5V 2T6',
@@ -152,7 +169,7 @@ export const LiveTransactionTester: React.FC<LiveTransactionTesterProps> = ({ on
         items: [
           {
             id: 'live-paypal-test',
-            name: `Live PayPal Transaction Test (${capturedCurrency} $${capturedAmount})`,
+            name: `Live ${cardBrand ? `${cardBrand} Card` : 'PayPal'} Transaction Test (${capturedCurrency} $${capturedAmount})`,
             price: Number(capturedAmount),
             quantity: 1,
           },
@@ -162,7 +179,7 @@ export const LiveTransactionTester: React.FC<LiveTransactionTesterProps> = ({ on
         shipping: 0,
         tax: 0,
         total: Number(capturedAmount),
-        paymentMethod: 'paypal',
+        paymentMethod: paymentSourceType === 'card' ? 'credit_card' : 'paypal',
       });
       dbSynced = dbRes.success;
       if (dbSynced && onOrderCreated) {
@@ -178,6 +195,9 @@ export const LiveTransactionTester: React.FC<LiveTransactionTesterProps> = ({ on
       currency: capturedCurrency,
       payerEmail,
       payerName,
+      paymentSourceType,
+      cardBrand,
+      cardLastDigits,
       environment: details?.environment || (isLive ? 'live' : 'sandbox'),
       timestamp: details?.createTime || new Date().toISOString(),
       dbSynced,
@@ -297,7 +317,7 @@ export const LiveTransactionTester: React.FC<LiveTransactionTesterProps> = ({ on
         >
           <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px', color: '#FF7A1A' }} />
           <div>
-            <strong>Important for Live PayPal Tests:</strong> PayPal blocks paying your own merchant account from the same PayPal account. Log in with a <strong>separate personal PayPal account</strong> when testing. Charges are real money and can be refunded below with one click.
+            <strong>Important for Live Payment Tests:</strong> You can test with a <strong>Visa / Mastercard debit or credit card</strong> (click the black Debit or Credit Card button) or a <strong>separate personal PayPal account</strong> (PayPal blocks paying your own merchant account from the same PayPal account). Charges are real money and can be refunded below with one click.
           </div>
         </div>
       )}
@@ -608,6 +628,19 @@ export const LiveTransactionTester: React.FC<LiveTransactionTesterProps> = ({ on
                 {r.payerEmail && (
                   <div>
                     Payer: <strong>{r.payerName ? `${r.payerName} (${r.payerEmail})` : r.payerEmail}</strong>
+                  </div>
+                )}
+
+                {(r.cardBrand || r.paymentSourceType) && (
+                  <div>
+                    Method:{' '}
+                    <strong>
+                      {r.cardBrand
+                        ? `${r.cardBrand}${r.cardLastDigits ? ` •••• ${r.cardLastDigits}` : ''}`
+                        : r.paymentSourceType === 'card'
+                        ? 'Debit / Credit Card'
+                        : 'PayPal'}
+                    </strong>
                   </div>
                 )}
 
