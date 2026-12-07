@@ -548,8 +548,8 @@ export default function CheckoutPage() {
                 <p style={{ fontSize: '12.5px', color: '#64748B', margin: '0 0 16px', lineHeight: 1.5 }}>
                   {paymentMethod === 'card' ? (
                     <>
-                      Click <strong>Debit or Credit Card</strong> below to securely enter your Visa or credit/debit card details and pay{' '}
-                      <strong style={{ color: '#0F172A' }}>${grandTotal.toFixed(2)} CAD</strong>.
+                      Complete your Visa, Mastercard, Amex, or Discover payment of{' '}
+                      <strong style={{ color: '#0F172A' }}>${grandTotal.toFixed(2)} CAD</strong> securely through PayPal.
                     </>
                   ) : (
                     <>
